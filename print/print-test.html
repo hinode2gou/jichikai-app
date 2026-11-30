@@ -25,7 +25,9 @@
   <h1>感熱プリンター テスト</h1>
   <div id="env"></div>
 
-  <button id="btn-connect">① プリンターを選んで接続</button>
+  <button id="btn-ble">① 接続（BLE・ペア設定不要）</button>
+  <button id="btn-ble-all" class="sub">①' 一覧に出ないとき：すべての機器から探す</button>
+  <button id="btn-connect" class="sub">① 接続（従来方式・要ペア設定）</button>
   <button id="btn-info" disabled>② 型番・状態を調べる（印字しない）</button>
   <button id="btn-print" disabled>③ テスト印刷</button>
   <button id="btn-close" class="sub" disabled>切断</button>
@@ -57,10 +59,12 @@ const WIDTH = 384;
 const ROW_BYTES = WIDTH / 8;
 const BLOCK_ROWS = 255;
 
-let port = null;
-let reader = null;
-let readTask = null;
-let closing = false;
+// BLEで中身を調べられるサービス。Web Bluetoothはここに書いたものしか見えない
+const BLE_SERVICES = [0xFF00, 0xFF10, 0xFFE0, 0xFEE7, 0x18F0, 0xAE30,
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455', 'e7810a71-73ae-499d-8c15-faa9aef0c3f2'];
+const uuid16 = n => `0000${n.toString(16).padStart(4, '0')}-0000-1000-8000-00805f9b34fb`;
+
+let link = null; // 接続中の相手（{ send, close }）
 let rx = [];
 
 const $ = id => document.getElementById(id);
@@ -74,10 +78,11 @@ function log(msg) {
 }
 
 function setBusy(busy) {
-  $('btn-connect').disabled = busy || !!port;
-  $('btn-info').disabled = busy || !port;
-  $('btn-print').disabled = busy || !port;
-  $('btn-close').disabled = busy || !port;
+  $('btn-ble').disabled = $('btn-ble-all').disabled = busy || !!link || !('bluetooth' in navigator);
+  $('btn-connect').disabled = busy || !!link || !('serial' in navigator);
+  $('btn-info').disabled = busy || !link;
+  $('btn-print').disabled = busy || !link;
+  $('btn-close').disabled = busy || !link;
 }
 
 async function run(label, fn) {
@@ -91,60 +96,164 @@ async function run(label, fn) {
   }
 }
 
-async function readLoop(p) {
-  while (!closing && p.readable) {
-    reader = p.readable.getReader();
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        rx.push(...value);
-        log(`受信: ${hex(value)}  「${ascii(value)}」`);
+function onData(bytes) {
+  rx.push(...bytes);
+  log(`受信: ${hex(bytes)}  「${ascii(bytes)}」`);
+}
+
+const chunkOption = () => Math.max(16, Number($('opt-chunk').value) || 256);
+const delayOption = () => Math.max(0, Number($('opt-delay').value) || 0);
+
+// 従来方式（Web Serial）
+async function connectSerial() {
+  const port = await navigator.serial.requestPort();
+  log('接続中…');
+  await port.open({ baudRate: 115200 });
+  let reader = null;
+  let closing = false;
+  const readTask = (async () => {
+    while (!closing && port.readable) {
+      reader = port.readable.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          onData(value);
+        }
+      } catch (e) {
+        log(`受信エラー: ${e.message}`);
+      } finally {
+        reader.releaseLock();
+        reader = null;
       }
-    } catch (e) {
-      log(`受信エラー: ${e.message}`);
-    } finally {
-      reader.releaseLock();
-      reader = null;
     }
+  })();
+  link = {
+    ble: false,
+    async send(bytes) {
+      const chunk = chunkOption();
+      const delay = delayOption();
+      const writer = port.writable.getWriter();
+      try {
+        for (let i = 0; i < bytes.length; i += chunk) {
+          await writer.write(bytes.slice(i, i + chunk));
+          if (delay) await sleep(delay);
+        }
+      } finally {
+        writer.releaseLock();
+      }
+    },
+    async close() {
+      closing = true;
+      if (reader) await reader.cancel();
+      await readTask;
+      await port.close();
+    },
+  };
+  log('接続しました（従来方式）');
+}
+
+// BLE（Web Bluetooth）。FF02に書き込み、FF01で応答、FF03で送ってよい個数を受け取る
+async function connectBle(all) {
+  const device = await navigator.bluetooth.requestDevice(all
+    ? { acceptAllDevices: true, optionalServices: BLE_SERVICES }
+    : { filters: [{ namePrefix: 'PPS1' }], optionalServices: BLE_SERVICES });
+  log(`選んだ機器: ${device.name || '（名前なし）'}`);
+  log('接続中…');
+  const server = await device.gatt.connect();
+  try {
+    await setupBle(device, server);
+  } catch (e) {
+    device.gatt.disconnect();
+    throw e;
   }
 }
 
-async function connect() {
-  const p = await navigator.serial.requestPort();
-  log('接続中…');
-  await p.open({ baudRate: 115200 });
-  port = p;
-  closing = false;
-  readTask = readLoop(p);
-  log('接続しました');
+async function setupBle(device, server) {
+  const found = new Map();
+  for (const service of await server.getPrimaryServices()) {
+    log(`サービス: ${service.uuid}`);
+    for (const c of await service.getCharacteristics()) {
+      const props = ['read', 'write', 'writeWithoutResponse', 'notify', 'indicate'].filter(k => c.properties[k]);
+      log(`  項目: ${c.uuid}（${props.join(', ')}）`);
+      found.set(c.uuid, c);
+    }
+  }
+  const tx = found.get(uuid16(0xFF02));
+  const reply = found.get(uuid16(0xFF01));
+  const flow = found.get(uuid16(0xFF03));
+  if (!tx) throw new Error('印字データの送り先(FF02)がありません。この記録を送ってください');
+
+  let credits = 0;
+  let packet = 0;
+  const listen = async (c, handler) => {
+    c.addEventListener('characteristicvaluechanged', e => {
+      const v = e.target.value;
+      handler(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    });
+    await c.startNotifications();
+  };
+  if (reply) await listen(reply, onData);
+  if (flow) {
+    await listen(flow, b => {
+      if (b[0] === 0x01) {
+        credits += b[1];
+      } else if (b[0] === 0x02) {
+        packet = b[1] | (b[2] << 8);
+        log(`1回に送れる大きさ: ${packet}バイト`);
+      }
+    });
+    const end = Date.now() + 15000;
+    while (!(credits && packet) && Date.now() < end) await sleep(100);
+    if (!credits) log('送信の許可(FF03)が届きません。許可を待たずに少しずつ送ります');
+  }
+  const useCredits = credits > 0;
+
+  const onLost = () => {
+    log('接続が切れました');
+    link = null;
+    setBusy(false);
+  };
+  device.addEventListener('gattserverdisconnected', onLost);
+
+  link = {
+    ble: true,
+    async send(bytes) {
+      const size = Math.min(chunkOption(), packet || 20);
+      const delay = delayOption() || (useCredits ? 0 : 20);
+      for (let i = 0; i < bytes.length; i += size) {
+        if (useCredits) {
+          const end = Date.now() + 10000;
+          while (credits <= 0) {
+            if (Date.now() > end) throw new Error(`送信の許可が途切れました（${i}/${bytes.length}バイト）`);
+            await sleep(5);
+          }
+          credits--;
+        }
+        const part = bytes.slice(i, i + size);
+        if (tx.properties.writeWithoutResponse) await tx.writeValueWithoutResponse(part);
+        else await tx.writeValueWithResponse(part);
+        if (delay) await sleep(delay);
+      }
+    },
+    async close() {
+      device.removeEventListener('gattserverdisconnected', onLost);
+      device.gatt.disconnect();
+    },
+  };
+  log('接続しました（BLE）');
 }
 
 async function disconnect() {
-  closing = true;
   try {
-    if (reader) await reader.cancel();
-    await readTask;
-    await port.close();
+    await link.close();
     log('切断しました');
   } finally {
-    port = null;
+    link = null;
   }
 }
 
-async function send(bytes) {
-  const chunk = Math.max(16, Number($('opt-chunk').value) || 256);
-  const delay = Math.max(0, Number($('opt-delay').value) || 0);
-  const writer = port.writable.getWriter();
-  try {
-    for (let i = 0; i < bytes.length; i += chunk) {
-      await writer.write(bytes.slice(i, i + chunk));
-      if (delay) await sleep(delay);
-    }
-  } finally {
-    writer.releaseLock();
-  }
-}
+const send = bytes => link.send(bytes);
 
 async function waitFor(test, timeout) {
   const end = Date.now() + timeout;
@@ -230,14 +339,14 @@ function drawReceipt() {
   }
 }
 
-// canvas を 1bit の画像データにする（MSBが左、1=黒）。255行ごとに区切る
-function rasterBytes() {
+// canvas を 1bit の画像データにする（MSBが左、1=黒）。BLEでは1枚を1つのまとまりで送る
+function rasterBytes(blockRows) {
   const canvas = $('preview');
   const h = canvas.height;
   const px = canvas.getContext('2d').getImageData(0, 0, WIDTH, h).data;
   const out = [];
-  for (let top = 0; top < h; top += BLOCK_ROWS) {
-    const rows = Math.min(BLOCK_ROWS, h - top);
+  for (let top = 0; top < h; top += blockRows) {
+    const rows = Math.min(blockRows, h - top);
     out.push(0x1D, 0x76, 0x30, 0x00, ROW_BYTES, 0x00, rows & 0xFF, rows >> 8);
     for (let y = top; y < top + rows; y++) {
       for (let bx = 0; bx < ROW_BYTES; bx++) {
@@ -267,7 +376,7 @@ async function testPrint() {
   await send(new Uint8Array([0x10, 0xFF, 0x10, 0x00, density]));
   if (!await waitFor(hasOk, 1500)) log('濃さの応答なし（そのまま続行）');
 
-  const raster = rasterBytes();
+  const raster = rasterBytes(link.ble ? $('preview').height : BLOCK_ROWS);
   const body = new Uint8Array(head.length + raster.length + 3);
   body.set(head, 0);
   body.set(raster, head.length);
@@ -289,16 +398,21 @@ async function testPrint() {
 function showEnv() {
   const secure = window.isSecureContext;
   const serial = 'serial' in navigator;
+  const ble = 'bluetooth' in navigator;
   const chrome = (navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1];
   $('env').innerHTML = [
     `安全な接続（HTTPS/localhost）: ${secure ? '○' : '✕'}`,
-    `Web Serial: ${serial ? '○ 使える' : '✕ 使えない'}`,
+    `BLE: ${ble ? '○ 使える' : '✕ 使えない'}`,
+    `従来方式（Web Serial）: ${serial ? '○ 使える' : '✕ 使えない'}`,
     `Chrome: ${chrome || '不明'}`,
+    'ページの版: 2',
   ].join('<br>');
-  if (!serial) $('btn-connect').disabled = true;
+  setBusy(false);
 }
 
-$('btn-connect').onclick = () => run('接続', connect);
+$('btn-ble').onclick = () => run('接続', () => connectBle(false));
+$('btn-ble-all').onclick = () => run('接続', () => connectBle(true));
+$('btn-connect').onclick = () => run('接続', connectSerial);
 $('btn-info').onclick = () => run('問い合わせ', getInfo);
 $('btn-print').onclick = () => run('印刷', testPrint);
 $('btn-close').onclick = () => run('切断', disconnect);
