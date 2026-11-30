@@ -195,6 +195,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Hiragino Sans','Hiragino Kaku
 .term-block-label{font-size:12px;font-weight:600;color:var(--text2);margin:6px 0 4px;}
 .confirm-amount{font-size:22px;font-weight:700;color:var(--text);margin:8px 0 2px;}
 .confirm-amount-sub{font-size:12px;color:var(--text2);margin-bottom:8px;}
+.receipt-canvas{display:block;width:100%;max-width:288px;margin:8px auto;background:#fff;border:1px solid var(--gray-b);}
+.receipt-check{display:flex;align-items:center;gap:8px;font-size:14px;margin:8px 0;}
+.receipt-check input{width:18px;height:18px;}
+.receipt-status{font-size:13px;color:var(--text2);min-height:20px;margin:6px 0;line-height:1.5;}
 
 /* スマホ幅（約480px以下）の振込消込。1行に部屋情報・バッジ・6ヶ月のマスを横並びにすると
    マスが約24pxしか取れず横にもはみ出すため、1段目＝部屋番号・氏名・未確認バッジ、
@@ -1773,9 +1777,12 @@ function confirmToggleMonthYm(room, ym, inModal) {
   const label = billable.map(ymLabel).join('・');
   const total = billable.length * MONTHLY_FEE;
   const isCancel  = actionFn === 'unreceiveMonth';
-  const okAction  = inModal
-    ? `${actionFn}Ym(${room},'${ym}');refreshModal(${room})`
-    : `${actionFn}Ym(${room},'${ym}');closeModal()`;
+  // 受領登録は、続けて領収書を印刷できるように receiveWithReceipt を通す
+  const okAction  = !isCancel
+    ? `receiveWithReceipt(${room},'${ym}',${!!inModal})`
+    : inModal
+      ? `${actionFn}Ym(${room},'${ym}');refreshModal(${room})`
+      : `${actionFn}Ym(${room},'${ym}');closeModal()`;
 
   document.getElementById('modal-root').innerHTML = `
     <div class="overlay">
@@ -1791,6 +1798,371 @@ function confirmToggleMonthYm(room, ym, inModal) {
         </div>
       </div>
     </div>`;
+}
+
+// ===================================================
+// 領収書の印刷（感熱プリンター GKE S1、BLEで接続）
+// ===================================================
+// 領収書はcanvasに描いて画像として送る。控えは受領ログに残るため、別には保存しない。
+// 接続手順は解析資料（github.com/MarvinQuevedo/s1print）に基づく：FF02へ書き込み、FF01で応答、
+// FF03で「送ってよい個数」と1回の大きさを受け取る。端末のBluetooth設定でのペア設定は不要。
+const RECEIPT_ORG = '日之出北住宅２号棟自治会';
+const RECEIPT_WIDTH = 384; // 印字幅（ドット）
+let receiptJob = null;     // { room, months, back }  back: 閉じたら部屋詳細に戻る
+let printerDevice = null;  // 一度選んだプリンター（画面を開いている間は選び直さない）
+let printerLink = null;    // 接続中なら { send, waitOk }
+let receiptPrinting = false;
+
+// 受領登録してから、領収書を印刷するかを聞く
+function receiveWithReceipt(room, ym, inModal) {
+  const u = unpaid[room];
+  const invalidSet = getInvalidMonthSet(room);
+  const months = [];
+  if (u) {
+    for (let cur = u.from; ymToNum(cur) <= ymToNum(ym); cur = addMonths(cur, 1)) {
+      if (!invalidSet.has(cur)) months.push(cur);
+    }
+  }
+  receiveMonthYm(room, ym);
+  if (currentFloor !== null) renderRoomList(currentFloor);
+  if (!months.length) { inModal ? refreshModal(room) : closeModal(); return; }
+  receiptJob = { room, months, back: inModal };
+  const total = months.length * MONTHLY_FEE;
+  document.getElementById('modal-root').innerHTML = `
+    <div class="overlay">
+      <div class="confirm-modal">
+        <div class="confirm-title">受領登録しました</div>
+        <div class="confirm-body">${room}号室 ${escapeHtml(getRoomName(room))}
+          <div class="confirm-amount">¥${total.toLocaleString()}</div>
+          <div class="confirm-amount-sub">${receiptPeriodLines(months).join('<br>')}</div>
+        </div>
+        <div class="confirm-actions">
+          <button class="confirm-btn cancel" onclick="closeReceipt()">閉じる</button>
+          <button class="confirm-btn ok" onclick="openReceiptPreview(false)">領収書を印刷</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function closeReceipt() {
+  const job = receiptJob;
+  receiptJob = null;
+  if (job && job.back) refreshModal(job.room);
+  else closeModal();
+}
+
+// 支払い済みの月（滞納開始月より前で、無効期間でない月）
+function paidMonthList(room) {
+  const u = unpaid[room];
+  if (!u) return [];
+  const invalidSet = getInvalidMonthSet(room);
+  const list = [];
+  for (let cur = TERMS[0].startYM; ymToNum(cur) < ymToNum(u.from); cur = addMonths(cur, 1)) {
+    if (!invalidSet.has(cur)) list.push(cur);
+  }
+  return list;
+}
+
+// 部屋詳細からの再印刷：支払い済みの月の範囲を選ぶ
+function openReceiptPick(room) {
+  const list = paidMonthList(room);
+  if (!list.length) { showToast('支払い済みの月がありません'); return; }
+  const last = list[list.length - 1];
+  const term = TERMS.find(t => ymToNum(t.startYM) <= ymToNum(last) && ymToNum(last) <= ymToNum(t.endYM));
+  const first = (term && list.find(m => ymToNum(m) >= ymToNum(term.startYM))) || last;
+  const options = sel => list.map(m => `<option value="${m}"${m === sel ? ' selected' : ''}>${ymLabel(m)}</option>`).join('');
+  receiptJob = { room, months: [], back: true };
+  document.getElementById('modal-root').innerHTML = `
+    <div class="overlay">
+      <div class="confirm-modal">
+        <div class="confirm-title">${room}号室 領収書の印刷</div>
+        <div class="confirm-body">どの月の領収書を印刷しますか。
+          <label class="form-label" style="margin-top:10px;">はじめの月</label>
+          <select class="from-edit-field" id="receipt-from">${options(first)}</select>
+          <label class="form-label">おわりの月</label>
+          <select class="from-edit-field" id="receipt-to">${options(last)}</select>
+        </div>
+        <div class="confirm-actions">
+          <button class="confirm-btn cancel" onclick="closeReceipt()">キャンセル</button>
+          <button class="confirm-btn ok" onclick="submitReceiptPick()">次へ</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+function submitReceiptPick() {
+  let a = ymToNum(document.getElementById('receipt-from').value);
+  let b = ymToNum(document.getElementById('receipt-to').value);
+  if (a > b) [a, b] = [b, a];
+  receiptJob.months = paidMonthList(receiptJob.room).filter(m => ymToNum(m) >= a && ymToNum(m) <= b);
+  openReceiptPreview(true);
+}
+
+// 宛名の初期値。姓と名の間に空白があれば苗字だけ、なければ登録名の全部
+function receiptName(room) {
+  const name = (getRoomName(room) || '').replace(/^[\s✕✖×]+/, '').trim();
+  return name.split(/[\s　]+/)[0];
+}
+
+// 対象月を「はじめ～おわり（Nヶ月）」にする。途中に集金しない月があれば、範囲を分けて並べる
+function receiptPeriodLines(months) {
+  const ranges = [];
+  months.forEach(m => {
+    const r = ranges[ranges.length - 1];
+    if (r && addMonths(r[1], 1) === m) r[1] = m;
+    else ranges.push([m, m]);
+  });
+  const lines = ranges.map(([a, b]) => a === b ? ymLabel(a) : `${ymLabel(a)}～${ymLabel(b)}`);
+  if (lines.length === 1) return [`${lines[0]}（${months.length}ヶ月）`];
+  return [...lines, `（計${months.length}ヶ月）`];
+}
+
+function openReceiptPreview(reissue) {
+  const job = receiptJob;
+  if (!job) return;
+  const supported = 'bluetooth' in navigator;
+  document.getElementById('modal-root').innerHTML = `
+    <div class="overlay">
+      <div class="modal">
+        <div class="modal-title">領収書の印刷</div>
+        <label class="form-label" style="margin-top:8px;">宛名（「様」は自動で付きます）</label>
+        <input class="from-edit-field" id="receipt-name" value="${escapeHtml(receiptName(job.room))}" oninput="drawReceipt()">
+        <label class="receipt-check"><input type="checkbox" id="receipt-reissue"${reissue ? ' checked' : ''} onchange="drawReceipt()">「再発行」と印字する</label>
+        <canvas class="receipt-canvas" id="receipt-canvas" width="${RECEIPT_WIDTH}" height="10"></canvas>
+        <div class="receipt-status" id="receipt-status">${supported ? 'プリンターの電源を入れてから「印刷する」を押します。' : 'この端末のブラウザからは印刷できません（ChromeOSかAndroidのChromeを使ってください）。'}</div>
+        <button class="memo-save-btn" id="receipt-print-btn" onclick="printReceipt()"${supported ? '' : ' disabled'}>🖨️ 印刷する</button>
+        <button class="modal-close" onclick="closeReceipt()">閉じる</button>
+      </div>
+    </div>`;
+  drawReceipt();
+}
+
+// 領収書の文字（Googleのフォント配信）。印刷画面を開いたときに読み込み、読めなければ端末の標準の文字になる。
+// 起動時には読み込まない（通信が遅いと画面が出なくなるため）
+const RECEIPT_FONT = 'Zen Kaku Gothic New';
+let receiptFontSheet = null;
+
+async function loadReceiptFont(text) {
+  if (!receiptFontSheet) {
+    receiptFontSheet = new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = 'https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@400;500;700&display=swap';
+      link.onload = resolve;
+      link.onerror = () => { link.remove(); receiptFontSheet = null; reject(new Error('font')); };
+      document.head.appendChild(link);
+    });
+  }
+  const load = receiptFontSheet.then(() => Promise.all(
+    [400, 500, 700].map(w => document.fonts.load(`${w} 24px "${RECEIPT_FONT}"`, text))));
+  // 通信できないときに印刷を待たせすぎない
+  await Promise.race([load, new Promise(r => setTimeout(r, 5000))]).catch(() => {});
+}
+
+// 描いてから、文字の読み込みが済んだらもう一度描く
+function drawReceipt() {
+  const text = renderReceipt();
+  if (text) loadReceiptFont(text).then(renderReceipt);
+}
+
+// 領収書をcanvasに描き、使った文字を返す
+function renderReceipt() {
+  const canvas = document.getElementById('receipt-canvas');
+  const job = receiptJob;
+  if (!canvas || !job) return '';
+  const name = document.getElementById('receipt-name').value.trim();
+  const reissue = document.getElementById('receipt-reissue').checked;
+  const today = new Date();
+  const total = job.months.length * MONTHLY_FEE;
+  const W = RECEIPT_WIDTH;
+  const periods = receiptPeriodLines(job.months);
+  const g = canvas.getContext('2d', { willReadFrequently: true });
+  canvas.height = 460 + (reissue ? 36 : 0) + (periods.length - 1) * 30;
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, W, canvas.height);
+  g.fillStyle = '#000';
+  g.textBaseline = 'middle';
+  let used = '';
+  const text = (t, size, weight, align, y, spacing = 0, margin = 8) => {
+    used += t;
+    g.font = `${weight} ${size}px "${RECEIPT_FONT}", sans-serif`;
+    g.letterSpacing = `${spacing}px`;
+    g.textAlign = align;
+    // 中央そろえは、末尾の文字の後ろに付く字間の分だけ右へ寄せる
+    const x = align === 'center' ? W / 2 + spacing / 2 : align === 'right' ? W - margin : margin;
+    g.fillText(t, x, y, W - margin - 8);
+    g.letterSpacing = '0px';
+  };
+  const line = (y, h, x = 8, w = W - 16) => g.fillRect(x, y, w, h);
+
+  let y = 14;
+  text('領収書', 28, 400, 'center', y + 22, 14);
+  line(y + 22, 2, 34, 70);
+  line(y + 22, 2, W - 104, 70);
+  y += 56;
+  text(`発行日 ${today.getFullYear()}年${today.getMonth()+1}月${today.getDate()}日`, 17, 500, 'right', y + 10);
+  y += 30;
+  if (reissue) { text('【再発行】', 24, 700, 'center', y + 16); y += 36; }
+  text(`${job.room}号室　${name ? name + ' 様' : '様'}`, 28, 500, 'left', y + 20);
+  y += 44;
+  line(y, 1);
+  y += 18;
+  line(y, 2);
+  text(`¥${total.toLocaleString()}－`, 50, 700, 'center', y + 44);
+  y += 84;
+  line(y, 2);
+  y += 18;
+  ['但し 自治会・共益費として', ...periods, '上記、領収しました。'].forEach(t => {
+    text(t, 17, 500, 'left', y + 13);
+    y += 26;
+  });
+  y += 12;
+  line(y, 1);
+  y += 16;
+  text(`${RECEIPT_ORG}　印`, 21, 500, 'right', y + 18, 0, 36); // 印が端に寄らないよう右を空ける
+  y += 52;
+
+  // 下の余りを切り、印字と同じ白黒にする（見本と実物を揃える）
+  const image = g.getImageData(0, 0, W, y);
+  const d = image.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = d[i] * 0.299 + d[i+1] * 0.587 + d[i+2] * 0.114 < 140 ? 0 : 255;
+    d[i] = d[i+1] = d[i+2] = v;
+    d[i+3] = 255;
+  }
+  canvas.height = y;
+  g.putImageData(image, 0, 0);
+  return used;
+}
+
+// canvasを1bitの画像（MSBが左、1=黒）にして、印刷の命令を前に付ける
+function receiptPrintData(canvas) {
+  const h = canvas.height;
+  const rowBytes = RECEIPT_WIDTH / 8;
+  const px = canvas.getContext('2d').getImageData(0, 0, RECEIPT_WIDTH, h).data;
+  const head = [
+    ...new Array(12).fill(0),
+    0x10, 0xFF, 0xF1, 0x03,                                    // 開始
+    0x1D, 0x76, 0x30, 0x00, rowBytes, 0x00, h & 0xFF, h >> 8,  // 画像（BLEは1枚を1回で送る）
+  ];
+  const data = new Uint8Array(head.length + rowBytes * h + 3);
+  data.set(head, 0);
+  for (let i = 0; i < RECEIPT_WIDTH * h; i++) {
+    const p = i * 4;
+    if (px[p] * 0.299 + px[p+1] * 0.587 + px[p+2] * 0.114 < 140) {
+      data[head.length + (i >> 3)] |= 0x80 >> (i & 7);
+    }
+  }
+  data.set([0x1B, 0x4A, 0x50], data.length - 3);               // 紙送り
+  return data;
+}
+
+const printerSleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function connectPrinter() {
+  if (printerLink) return printerLink;
+  if (!printerDevice) {
+    printerDevice = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'PPS1' }], optionalServices: [0xFF00],
+    });
+  }
+  const device = printerDevice;
+  try {
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(0xFF00);
+    const tx = await service.getCharacteristic(0xFF02);
+    let credits = 0, packet = 0, reply = [];
+    const listen = async (uuid, handler) => {
+      const c = await service.getCharacteristic(uuid);
+      c.oncharacteristicvaluechanged = e => {
+        const v = e.target.value;
+        handler(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+      };
+      await c.startNotifications();
+    };
+    await listen(0xFF01, b => reply.push(...b));
+    await listen(0xFF03, b => {
+      if (b[0] === 0x01) credits += b[1];
+      else if (b[0] === 0x02) packet = b[1] | (b[2] << 8);
+    });
+    const limit = Date.now() + 15000;
+    while (!(credits && packet) && Date.now() < limit) await printerSleep(100);
+    const useCredits = credits > 0; // 届かないときは、少しずつ間を空けて送る
+    device.ongattserverdisconnected = () => { printerLink = null; };
+    printerLink = {
+      async send(bytes) {
+        reply = [];
+        const size = Math.min(256, packet || 20);
+        for (let i = 0; i < bytes.length; i += size) {
+          if (useCredits) {
+            const end = Date.now() + 10000;
+            while (credits <= 0) {
+              if (Date.now() > end) throw new Error('送信が途中で止まりました');
+              await printerSleep(5);
+            }
+            credits--;
+          }
+          await tx.writeValueWithoutResponse(bytes.slice(i, i + size));
+          if (!useCredits) await printerSleep(20);
+        }
+      },
+      async waitOk(ms) {
+        const end = Date.now() + ms;
+        while (Date.now() < end) {
+          if (String.fromCharCode(...reply).includes('OK') || reply.includes(0xAA)) return true;
+          await printerSleep(50);
+        }
+        return false;
+      },
+    };
+    return printerLink;
+  } catch (e) {
+    dropPrinter();
+    throw e;
+  }
+}
+
+// 接続をやめて、次回はプリンターを選び直す
+function dropPrinter() {
+  if (printerDevice && printerDevice.gatt.connected) printerDevice.gatt.disconnect();
+  printerDevice = null;
+  printerLink = null;
+}
+
+async function printReceipt() {
+  const canvas = document.getElementById('receipt-canvas');
+  if (!canvas || receiptPrinting) return;
+  receiptPrinting = true;
+  const show = msg => { const el = document.getElementById('receipt-status'); if (el) el.textContent = msg; };
+  const button = () => document.getElementById('receipt-print-btn');
+  button().disabled = true;
+  try {
+    show('プリンターに接続中…');
+    const link = await connectPrinter();
+    show('印刷中…');
+    await loadReceiptFont(renderReceipt());
+    renderReceipt();
+    const data = receiptPrintData(canvas);
+    await link.send(new Uint8Array([0x10, 0xFF, 0x10, 0x00, 0x01])); // 濃さ：中
+    await link.waitOk(1500);
+    await link.send(data);
+    await link.send(new Uint8Array([0x10, 0xFF, 0xF1, 0x45]));       // 終了（印字が済むとOKが返る）
+    if (await link.waitOk(20000)) {
+      // 同じ画面からもう一度印刷するときは、二重発行にならないよう「再発行」にする
+      const check = document.getElementById('receipt-reissue');
+      if (check) { check.checked = true; renderReceipt(); }
+      show('印刷しました。もう一度印刷すると「再発行」になります。');
+    } else {
+      show('プリンターから完了の返事がありません。紙が出たか確認してください。');
+    }
+  } catch (e) {
+    const notChosen = e.name === 'NotFoundError' && !printerDevice;
+    dropPrinter();
+    show(notChosen ? 'プリンターが選ばれていません。' : `印刷できませんでした（${e.message}）。電源と紙を確認して、もう一度押してください。`);
+  } finally {
+    receiptPrinting = false;
+    if (button()) button().disabled = false;
+  }
 }
 
 // ===================================================
@@ -2754,6 +3126,7 @@ function openModal(room) {
     累計未払い期間: <b>${hasUnpaid(room) ? u.from + ' 〜 ' + u.to : 'なし'}</b><br>
     累計未払い月数: <b>${totalMc}ヶ月</b>　今期未払い: <b>${mc}ヶ月 / ¥${amt.toLocaleString()}</b>
     ${u.longFlag===1 ? '<br><span style="color:var(--red);font-size:12px;">⚠ 長期未払い（10ヶ月以上）</span>' : ''}
+    ${u.from ? `<button class="from-edit-btn" onclick="openReceiptPick(${room})">🧾 領収書を印刷</button>` : ''}
     ${u.from ? `<button class="from-edit-btn" onclick="openFromEdit(${room})">✏️ 滞納開始月を修正（お金は記録しない）</button>` : ''}
   </div>`;
 
@@ -4787,11 +5160,19 @@ const HELP_SECTIONS = [
       steps: ['「自治会費管理」を開き、階を選びます',
               '受け取った最後の月のマスをタップします（滞納がある場合は、古い月からその月までがまとめて対象になります）',
               '確認画面の<b>合計金額</b>が、受け取るお金と合っているのを確かめて「登録する」を押します',
+              '領収書を渡すときは「領収書を印刷」を押します（渡さないときは「閉じる」）',
               '右上の「未同期」ボタンを押して<b>同期</b>します（「同期済」になれば完了）',
               '「出納連携」を開き、「収支記録に反映する」を押します',
               '反映した金額と、手元の現金が合うか数えます'],
       note: '合計金額が受け取るお金より多いときは登録せず、「受け取る月がずれている」の手順で開始月を直してください。',
       go: [['collection', '自治会費管理'], ['ledger', '出納連携']] },
+    { q: '領収書を印刷する',
+      steps: ['プリンターの電源を入れます',
+              '受領登録の直後は「領収書を印刷」を押します。後から印刷するときは、部屋の<b>名前</b>をタップして「領収書を印刷」を押し、月を選びます',
+              '宛名を確かめます（苗字だけにしたいときは、ここで直せます）',
+              '「印刷する」を押します。最初の1回は一覧から <b>PPS1_</b> で始まるプリンターを選びます'],
+      note: 'スマホやタブレットのBluetooth設定でのペア設定は要りません。後からの印刷と2枚目は「再発行」と印字されます（チェックを外すと印字しません）。いつも苗字だけで出したいときは、住人情報管理で姓と名の間に空白を入れます。iPhoneからは印刷できません。',
+      go: [['collection', '自治会費管理']] },
     { q: '何年も前の滞納分を受け取る',
       steps: ['「自治会費管理」で、部屋の<b>名前</b>をタップします',
               '滞納のある期がすべて並ぶので、受け取った最後の月をタップします',
