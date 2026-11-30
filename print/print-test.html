@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>感熱プリンター テスト</title>
+<style>
+  body { font-family: sans-serif; margin: 0; padding: 16px; background: #f2f2f2; color: #222; }
+  main { max-width: 480px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  button { display: block; width: 100%; padding: 14px; margin: 8px 0; font-size: 17px; border: 0; border-radius: 8px; background: #1565c0; color: #fff; }
+  button.sub { background: #607d8b; }
+  button:disabled { opacity: .4; }
+  #env { font-size: 14px; background: #fff; border-radius: 8px; padding: 10px; }
+  details { background: #fff; border-radius: 8px; padding: 10px; margin: 8px 0; }
+  label { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 8px 0; font-size: 14px; }
+  select, input { font-size: 15px; padding: 4px; max-width: 55%; }
+  canvas { display: block; width: 100%; max-width: 384px; margin: 8px auto; background: #fff; box-shadow: 0 0 4px #999; }
+  pre { background: #111; color: #cfe; font-size: 12px; padding: 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-all; min-height: 80px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>感熱プリンター テスト</h1>
+  <div id="env"></div>
+
+  <button id="btn-connect">① プリンターを選んで接続</button>
+  <button id="btn-info" disabled>② 型番・状態を調べる（印字しない）</button>
+  <button id="btn-print" disabled>③ テスト印刷</button>
+  <button id="btn-close" class="sub" disabled>切断</button>
+
+  <details>
+    <summary>紙が出ないときの調整</summary>
+    <label>濃さ
+      <select id="opt-density"><option value="0">薄い</option><option value="1" selected>中</option><option value="2">濃い</option></select>
+    </label>
+    <label>開始コマンド
+      <select id="opt-start"><option value="F1">10 FF F1 03（標準）</option><option value="FE">10 FF FE 01（別系統）</option></select>
+    </label>
+    <label>送る順番
+      <select id="opt-order"><option value="wake">00×12 → 開始</option><option value="start">開始 → 00×12</option></select>
+    </label>
+    <label>分割サイズ（バイト）<input id="opt-chunk" type="number" value="256" min="16" max="4096"></label>
+    <label>送信間隔（ミリ秒）<input id="opt-delay" type="number" value="0" min="0" max="200"></label>
+    <label>最後の紙送り（ドット）<input id="opt-feed" type="number" value="80" min="0" max="255"></label>
+  </details>
+
+  <canvas id="preview" width="384" height="10"></canvas>
+
+  <button id="btn-copy" class="sub">記録をコピー</button>
+  <pre id="log"></pre>
+</main>
+
+<script>
+const WIDTH = 384;
+const ROW_BYTES = WIDTH / 8;
+const BLOCK_ROWS = 255;
+
+let port = null;
+let reader = null;
+let readTask = null;
+let closing = false;
+let rx = [];
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+const ascii = bytes => Array.from(bytes, b => (b >= 32 && b < 127) ? String.fromCharCode(b) : '.').join('');
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString('ja-JP');
+  $('log').textContent += `[${t}] ${msg}\n`;
+}
+
+function setBusy(busy) {
+  $('btn-connect').disabled = busy || !!port;
+  $('btn-info').disabled = busy || !port;
+  $('btn-print').disabled = busy || !port;
+  $('btn-close').disabled = busy || !port;
+}
+
+async function run(label, fn) {
+  setBusy(true);
+  try {
+    await fn();
+  } catch (e) {
+    log(`${label}に失敗: ${e.name} ${e.message}`);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function readLoop(p) {
+  while (!closing && p.readable) {
+    reader = p.readable.getReader();
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        rx.push(...value);
+        log(`受信: ${hex(value)}  「${ascii(value)}」`);
+      }
+    } catch (e) {
+      log(`受信エラー: ${e.message}`);
+    } finally {
+      reader.releaseLock();
+      reader = null;
+    }
+  }
+}
+
+async function connect() {
+  const p = await navigator.serial.requestPort();
+  log('接続中…');
+  await p.open({ baudRate: 115200 });
+  port = p;
+  closing = false;
+  readTask = readLoop(p);
+  log('接続しました');
+}
+
+async function disconnect() {
+  closing = true;
+  try {
+    if (reader) await reader.cancel();
+    await readTask;
+    await port.close();
+    log('切断しました');
+  } finally {
+    port = null;
+  }
+}
+
+async function send(bytes) {
+  const chunk = Math.max(16, Number($('opt-chunk').value) || 256);
+  const delay = Math.max(0, Number($('opt-delay').value) || 0);
+  const writer = port.writable.getWriter();
+  try {
+    for (let i = 0; i < bytes.length; i += chunk) {
+      await writer.write(bytes.slice(i, i + chunk));
+      if (delay) await sleep(delay);
+    }
+  } finally {
+    writer.releaseLock();
+  }
+}
+
+async function waitFor(test, timeout) {
+  const end = Date.now() + timeout;
+  while (Date.now() < end) {
+    if (test(rx)) return true;
+    await sleep(50);
+  }
+  return false;
+}
+
+const hasOk = bytes => ascii(bytes).includes('OK') || bytes.includes(0xAA);
+
+async function query(label, cmd) {
+  rx = [];
+  log(`${label}を問い合わせ: ${hex(cmd)}`);
+  await send(new Uint8Array(cmd));
+  if (!await waitFor(b => b.length > 0, 2000)) {
+    log(`${label}: 応答なし`);
+    return null;
+  }
+  await sleep(300);
+  return rx.slice();
+}
+
+function describeStatus(b) {
+  const bits = [[0x01, '印字中'], [0x02, 'ふたが開いている'], [0x04, '紙切れ'], [0x08, '電池残量低下'], [0x20, '充電中'], [0x10, '高温'], [0x40, '高温']];
+  const found = bits.filter(([m]) => b & m).map(([, n]) => n);
+  return found.length ? found.join('・') : '準備完了';
+}
+
+async function getInfo() {
+  const model = await query('型番', [0x10, 0xFF, 0x20, 0xF0]);
+  if (model) log(`型番: ${ascii(model)}`);
+  const fw = await query('ファームウェア', [0x10, 0xFF, 0x20, 0xF1]);
+  if (fw) log(`ファームウェア: ${ascii(fw)}`);
+  const st = await query('状態', [0x10, 0xFF, 0x40]);
+  if (st) log(`状態: ${describeStatus(st[st.length - 1])}（解析元の機種と同じ意味とは限らない）`);
+  const bat = await query('電池', [0x10, 0xFF, 0x50, 0xF1]);
+  if (bat && bat.length >= 2) log(`電池: ${bat[1]}%`);
+}
+
+function drawReceipt() {
+  const canvas = $('preview');
+  const items = [
+    { text: 'テスト印刷（見本）', size: 34, bold: true, align: 'center' },
+    { rule: true },
+    { text: `印刷日時 ${new Date().toLocaleString('ja-JP')}`, size: 22 },
+    { text: '金額 ¥15,000－', size: 40, bold: true, align: 'center' },
+    { text: '但し 自治会費', size: 26 },
+    { text: '2026年10月～2027年3月分', size: 26 },
+    { text: '上記は印字確認用の見本です', size: 24 },
+    { rule: true },
+    { text: '文字の大きさ18 領収書 部屋番号 円', size: 18 },
+    { text: '文字の大きさ22 領収書 部屋番号 円', size: 22 },
+    { text: '文字の大きさ26 領収書 円', size: 26 },
+    { ruler: true },
+    { text: '← 左右の端の線が両方見えればOK →', size: 20, align: 'center' },
+    { text: '＝ここが末尾です＝', size: 24, align: 'center' },
+  ];
+  const heightOf = it => it.rule ? 16 : it.ruler ? 40 : Math.round(it.size * 1.5);
+  canvas.height = items.reduce((sum, it) => sum + heightOf(it), 16);
+  const g = canvas.getContext('2d', { willReadFrequently: true });
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, WIDTH, canvas.height);
+  g.fillStyle = '#000';
+  g.textBaseline = 'middle';
+  let y = 8;
+  for (const it of items) {
+    const h = heightOf(it);
+    if (it.rule) {
+      g.fillRect(0, y + 7, WIDTH, 2);
+    } else if (it.ruler) {
+      g.fillRect(0, y, 3, 32);
+      g.fillRect(WIDTH - 3, y, 3, 32);
+      g.fillRect(0, y + 30, WIDTH, 2);
+      for (let x = 0; x < WIDTH; x += 8) g.fillRect(x, y + (x % 64 ? 20 : 8), 1, x % 64 ? 10 : 22);
+    } else {
+      g.font = `${it.bold ? 'bold ' : ''}${it.size}px sans-serif`;
+      g.textAlign = it.align === 'center' ? 'center' : 'left';
+      g.fillText(it.text, it.align === 'center' ? WIDTH / 2 : 4, y + h / 2, WIDTH - 8);
+    }
+    y += h;
+  }
+}
+
+// canvas を 1bit の画像データにする（MSBが左、1=黒）。255行ごとに区切る
+function rasterBytes() {
+  const canvas = $('preview');
+  const h = canvas.height;
+  const px = canvas.getContext('2d').getImageData(0, 0, WIDTH, h).data;
+  const out = [];
+  for (let top = 0; top < h; top += BLOCK_ROWS) {
+    const rows = Math.min(BLOCK_ROWS, h - top);
+    out.push(0x1D, 0x76, 0x30, 0x00, ROW_BYTES, 0x00, rows & 0xFF, rows >> 8);
+    for (let y = top; y < top + rows; y++) {
+      for (let bx = 0; bx < ROW_BYTES; bx++) {
+        let v = 0;
+        for (let bit = 0; bit < 8; bit++) {
+          const i = (y * WIDTH + bx * 8 + bit) * 4;
+          const lum = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+          if (lum < 140) v |= 0x80 >> bit;
+        }
+        out.push(v);
+      }
+    }
+  }
+  return out;
+}
+
+async function testPrint() {
+  drawReceipt();
+  const density = Number($('opt-density').value);
+  const start = $('opt-start').value === 'FE' ? [0x10, 0xFF, 0xFE, 0x01] : [0x10, 0xFF, 0xF1, 0x03];
+  const wake = new Array(12).fill(0);
+  const feed = Math.min(255, Math.max(0, Number($('opt-feed').value) || 0));
+  const head = $('opt-order').value === 'start' ? [...start, ...wake] : [...wake, ...start];
+
+  rx = [];
+  log(`濃さを設定: ${density}`);
+  await send(new Uint8Array([0x10, 0xFF, 0x10, 0x00, density]));
+  if (!await waitFor(hasOk, 1500)) log('濃さの応答なし（そのまま続行）');
+
+  const raster = rasterBytes();
+  const body = new Uint8Array(head.length + raster.length + 3);
+  body.set(head, 0);
+  body.set(raster, head.length);
+  body.set([0x1B, 0x4A, feed], head.length + raster.length);
+  const t0 = Date.now();
+  log(`画像を送信: ${body.length}バイト（高さ${$('preview').height}ドット）`);
+  await send(body);
+  log(`送信完了（${((Date.now() - t0) / 1000).toFixed(1)}秒）`);
+
+  rx = [];
+  await send(new Uint8Array([0x10, 0xFF, 0xF1, 0x45]));
+  if (await waitFor(hasOk, 20000)) {
+    log(`印刷終了の応答あり（開始から${((Date.now() - t0) / 1000).toFixed(1)}秒）`);
+  } else {
+    log('印刷終了の応答がありません。紙が出たか確認してください');
+  }
+}
+
+function showEnv() {
+  const secure = window.isSecureContext;
+  const serial = 'serial' in navigator;
+  const chrome = (navigator.userAgent.match(/Chrome\/(\d+)/) || [])[1];
+  $('env').innerHTML = [
+    `安全な接続（HTTPS/localhost）: ${secure ? '○' : '✕'}`,
+    `Web Serial: ${serial ? '○ 使える' : '✕ 使えない'}`,
+    `Chrome: ${chrome || '不明'}`,
+  ].join('<br>');
+  if (!serial) $('btn-connect').disabled = true;
+}
+
+$('btn-connect').onclick = () => run('接続', connect);
+$('btn-info').onclick = () => run('問い合わせ', getInfo);
+$('btn-print').onclick = () => run('印刷', testPrint);
+$('btn-close').onclick = () => run('切断', disconnect);
+$('btn-copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($('env').innerText + '\n' + $('log').textContent);
+    log('記録をコピーしました');
+  } catch (e) {
+    log(`コピーできません: ${e.message}`);
+  }
+};
+
+showEnv();
+drawReceipt();
+</script>
+</body>
+</html>
