@@ -2059,7 +2059,18 @@ function receiptPrintData(canvas) {
 
 const printerSleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function connectPrinter() {
+// Bluetoothの処理は、返事が来ないと失敗にもならず待ち続けることがあるため、時間の上限を付ける
+function printerStep(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`「${label}」で応答がありません`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+// プリンターにつなぐ。AndroidのBLEは1回の接続に失敗することがあるため、いったん切って3回まで試す。
+// show には、いまどの段階かを表示する（止まった場所が分かるように）
+async function connectPrinter(show) {
   if (printerLink) return printerLink;
   if (!printerDevice) {
     printerDevice = await navigator.bluetooth.requestDevice({
@@ -2067,59 +2078,73 @@ async function connectPrinter() {
     });
   }
   const device = printerDevice;
-  try {
-    const server = await device.gatt.connect();
-    const service = await server.getPrimaryService(0xFF00);
-    const tx = await service.getCharacteristic(0xFF02);
-    let credits = 0, packet = 0, reply = [];
-    const listen = async (uuid, handler) => {
-      const c = await service.getCharacteristic(uuid);
-      c.oncharacteristicvaluechanged = e => {
-        const v = e.target.value;
-        handler(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
-      };
-      await c.startNotifications();
-    };
-    await listen(0xFF01, b => reply.push(...b));
-    await listen(0xFF03, b => {
-      if (b[0] === 0x01) credits += b[1];
-      else if (b[0] === 0x02) packet = b[1] | (b[2] << 8);
-    });
-    const limit = Date.now() + 15000;
-    while (!(credits && packet) && Date.now() < limit) await printerSleep(100);
-    const useCredits = credits > 0; // 届かないときは、少しずつ間を空けて送る
-    device.ongattserverdisconnected = () => { printerLink = null; };
-    printerLink = {
-      async send(bytes) {
-        reply = [];
-        const size = Math.min(256, packet || 20);
-        for (let i = 0; i < bytes.length; i += size) {
-          if (useCredits) {
-            const end = Date.now() + 10000;
-            while (credits <= 0) {
-              if (Date.now() > end) throw new Error('送信が途中で止まりました');
-              await printerSleep(5);
-            }
-            credits--;
-          }
-          await tx.writeValueWithoutResponse(bytes.slice(i, i + size));
-          if (!useCredits) await printerSleep(20);
-        }
-      },
-      async waitOk(ms) {
-        const end = Date.now() + ms;
-        while (Date.now() < end) {
-          if (String.fromCharCode(...reply).includes('OK') || reply.includes(0xAA)) return true;
-          await printerSleep(50);
-        }
-        return false;
-      },
-    };
-    return printerLink;
-  } catch (e) {
-    dropPrinter();
-    throw e;
+  let error;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await openPrinter(device, step => show(`接続中（${attempt}回目）：${step}…`));
+    } catch (e) {
+      error = e;
+      device.gatt.disconnect(); // 待ったままの接続も、これで打ち切られる
+      if (attempt < 3) await printerSleep(1500 * attempt);
+    }
   }
+  dropPrinter();
+  throw error;
+}
+
+async function openPrinter(device, step) {
+  step('プリンターにつなぐ');
+  const server = await printerStep(device.gatt.connect(), 10000, 'プリンターにつなぐ');
+  step('機能を調べる');
+  const service = await printerStep(server.getPrimaryService(0xFF00), 8000, '機能を調べる');
+  const tx = await printerStep(service.getCharacteristic(0xFF02), 8000, '機能を調べる');
+  let credits = 0, packet = 0, reply = [];
+  const listen = async (uuid, handler) => {
+    const c = await printerStep(service.getCharacteristic(uuid), 8000, '機能を調べる');
+    c.oncharacteristicvaluechanged = e => {
+      const v = e.target.value;
+      handler(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    };
+    await printerStep(c.startNotifications(), 8000, '返事の受け取りを始める');
+  };
+  step('返事の受け取りを始める');
+  await listen(0xFF01, b => reply.push(...b));
+  await listen(0xFF03, b => {
+    if (b[0] === 0x01) credits += b[1];
+    else if (b[0] === 0x02) packet = b[1] | (b[2] << 8);
+  });
+  step('送信の許可を待つ');
+  const limit = Date.now() + 15000;
+  while (!(credits && packet) && Date.now() < limit) await printerSleep(100);
+  const useCredits = credits > 0; // 届かないときは、少しずつ間を空けて送る
+  device.ongattserverdisconnected = () => { printerLink = null; };
+  printerLink = {
+    async send(bytes) {
+      reply = [];
+      const size = Math.min(256, packet || 20);
+      for (let i = 0; i < bytes.length; i += size) {
+        if (useCredits) {
+          const end = Date.now() + 10000;
+          while (credits <= 0) {
+            if (Date.now() > end) throw new Error('送信が途中で止まりました');
+            await printerSleep(5);
+          }
+          credits--;
+        }
+        await printerStep(tx.writeValueWithoutResponse(bytes.slice(i, i + size)), 8000, '送信');
+        if (!useCredits) await printerSleep(20);
+      }
+    },
+    async waitOk(ms) {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (String.fromCharCode(...reply).includes('OK') || reply.includes(0xAA)) return true;
+        await printerSleep(50);
+      }
+      return false;
+    },
+  };
+  return printerLink;
 }
 
 // 接続をやめて、次回はプリンターを選び直す
@@ -2131,14 +2156,16 @@ function dropPrinter() {
 
 async function printReceipt() {
   const canvas = document.getElementById('receipt-canvas');
-  if (!canvas || receiptPrinting) return;
-  receiptPrinting = true;
+  if (!canvas) return;
   const show = msg => { const el = document.getElementById('receipt-status'); if (el) el.textContent = msg; };
+  if (receiptPrinting) { show('前の印刷の処理が終わっていません。少し待ってから押してください。'); return; }
+  receiptPrinting = true;
   const button = () => document.getElementById('receipt-print-btn');
   button().disabled = true;
   try {
     show('プリンターに接続中…');
-    const link = await connectPrinter();
+    const link = await connectPrinter(show);
+    if (!canvas.isConnected) return; // 接続中に画面を閉じたときは印刷しない
     show('印刷中…');
     await loadReceiptFont(renderReceipt());
     renderReceipt();
