@@ -1584,7 +1584,7 @@ function monthStatus(room, monthIdx) {
 }
 // 年月（YYYY/MM）を直接指定して状態を返す（invalidSetは呼び出し側で計算済みなら渡して再計算を省く）
 function monthStatusYm(room, ym, invalidSetOpt) {
-  const invalidSet = invalidSetOpt || getInvalidMonthSet(room);
+  const invalidSet = invalidSetOpt || getInvalidMonthSet(room, ym);
   if (invalidSet.has(ym)) return 'invalid';
   const u   = unpaid[room];
   if (!u) return 'future';
@@ -1630,6 +1630,8 @@ function calcLongFlag(room, from, to) {
   return effectiveMonthCount(from, to, invalidSet) >= 10 ? 1 : 0;
 }
 // 指定部屋の無効月を YYYY/MM の Set にして返す。
+// throughYm を省略した場合は、今月とその部屋の支払い管理表の To の遅い方まで延長する（今月までだと、
+// 退去中の部屋でも今期の先の月が「未払い」に見えて集金額に入ってしまう）。
 // Toが空欄（現在も無効期間中）の場合、以前は常に「現在の年月」までしか延長しなかったが、
 // 呼び出し元が計算しようとしている期間の終端（throughYm、期切替時は新しい期の終わり）が
 // 未来の場合はそこまで延長しないと、まだ継続中のはずの無効期間の途中から通常の未払い月
@@ -1638,7 +1640,8 @@ function calcLongFlag(room, from, to) {
 function getInvalidMonthSet(room, throughYm) {
   const now = new Date();
   const nowYm = `${now.getFullYear()}/${String(now.getMonth()+1).padStart(2,'0')}`;
-  const fallbackYm = throughYm || nowYm;
+  const dataTo = unpaid[room] && unpaid[room].to;
+  const fallbackYm = throughYm || (dataTo && ymToNum(dataTo) > ymToNum(nowYm) ? dataTo : nowYm);
   const set = new Set();
   invalidPeriods
     .filter(r => String(r.room) === String(room))
@@ -3315,6 +3318,7 @@ async function initResidents() {
   if (navigator.onLine) {
     try {
       await refreshResidents();
+      await refreshInvalidPeriods(); // 退去中かどうかの表示に使う
       renderResidentList(); // 最新データで再描画
     } catch(e) { /* 取得失敗時はキャッシュ表示のまま */ }
   }
@@ -3340,7 +3344,7 @@ function renderResidentList() {
       html += `<div class="floor-label">${floor}階</div>`;
       lastFloor = floor;
     }
-    const nameDisp = r.name || '<span style="color:var(--text3);">未確認</span>';
+    const nameDisp = r.name || `<span style="color:var(--text3);">${moveOutRecord(r.room) ? '退去' : '未確認'}</span>`;
     const noteDisp = r.note || '';
     html += `<div class="resident-item" onclick="openResidentEdit(${r.room})">
       <div class="resident-room">${r.room}</div>
@@ -3357,20 +3361,29 @@ function renderResidentList() {
 function openResidentEdit(room) {
   const r = residents.find(r => r.room == room);
   if (!r) return;
+  const rec = moveOutRecord(room); // 退去中なら、次の人の入居をここで登録する
   document.getElementById('modal-root').innerHTML = `
     <div class="overlay" onclick="if(event.target===this)closeModal()">
       <div class="modal">
         <div class="modal-title">${room}号室</div>
-        <div class="modal-sub">住人情報を編集</div>
+        <div class="modal-sub">${rec ? `退去中（${ymLabel(rec.from)}から集金の対象外）` : '住人情報を編集'}</div>
         <div class="form-group">
-          <label class="form-label">氏名</label>
-          <input type="text" class="form-input" id="edit-name" value="${r.name||''}" placeholder="氏名を入力">
+          <label class="form-label">${rec ? '氏名（次に入居する人）' : '氏名'}</label>
+          <input type="text" class="form-input" id="edit-name" value="${escapeHtml(r.name || '')}" placeholder="氏名を入力">
         </div>
+        ${rec ? `<div class="form-group">
+          <label class="form-label">入居した月</label>
+          <input type="month" class="form-input" id="edit-movein">
+          <div style="font-size:12px;color:var(--text2);margin-top:4px;">この月から集金の対象になります。</div>
+        </div>` : ''}
         <div class="form-group">
           <label class="form-label">備考</label>
-          <input type="text" class="form-input" id="edit-note" value="${r.note||''}" placeholder="備考（空室・法人名など）">
+          <input type="text" class="form-input" id="edit-note" value="${escapeHtml(r.note || '')}" placeholder="備考（空室・法人名など）">
         </div>
         <button class="submit-btn" onclick="saveResident(${room})" style="margin-bottom:8px;">保存する</button>
+        ${rec
+          ? `<button class="modal-close" onclick="confirmDeleteInvalidPeriod(${room}, '${rec.from}')" style="margin-bottom:8px;">退去を取り消す</button>`
+          : `<button class="modal-close" onclick="startMoveOut(${room})" style="margin-bottom:8px;color:var(--red);border:1px solid var(--red);">退去</button>`}
         <button class="modal-close" onclick="closeModal()">キャンセル</button>
       </div>
     </div>`;
@@ -3381,6 +3394,12 @@ async function saveResident(room) {
   const note = document.getElementById('edit-note').value.trim();
   const idx = residents.findIndex(r => r.room == room);
   if (idx < 0) return;
+  const rec = moveOutRecord(room);
+  if (rec) {
+    const moveIn = document.getElementById('edit-movein')?.value;
+    if (moveIn) { await registerMoveIn(room, rec, name, note, moveIn.replace('-', '/')); return; }
+    if (name && name !== residents[idx].name) { showToast('入居した月を選んでください'); return; }
+  }
   residents[idx].name = name;
   residents[idx].note = note;
   // IndexedDB・LocalStorage両方を更新
@@ -5248,21 +5267,28 @@ const HELP_SECTIONS = [
   ]],
   ['入居・退去・引っ越し', [
     { q: '新しい人が入居した',
-      steps: ['「住人情報管理」で氏名を更新します',
-              '集金しない月がある場合は、<b>受領を登録する前に</b>「無効期間管理」で入居前の期間を登録します（終了は入居の前の月）',
+      steps: ['「住人情報管理」で部屋を開きます',
+              '退去中の部屋は、氏名と<b>入居した月</b>を入れて保存します（その月から集金の対象になります）',
+              '退去の登録がない部屋は、氏名を直します。集金しない月がある場合は、<b>受領を登録する前に</b>「無効期間管理」で登録します',
               '前の住人の記録で開始月がずれているときは、部屋の名前 →「滞納開始月を修正」で入居月にします'],
       go: [['residents', '住人情報管理'], ['invalid', '無効期間管理']] },
-    { q: '退去した・長く入院している',
-      steps: ['「無効期間管理」で期間を登録します。いつ終わるか分からないときは、終了を空欄にします',
-              '退去の場合は理由で「退去」を選び、開始をいなくなった月にします。確認画面のあと、<b>それまでの滞納はなかったもの</b>になり、入居者一覧表は空欄になります',
-              '期間が終わったら、一覧の「終了」で終了月を確定します（次の人が入居したときは、入居の前の月）'],
-      note: '退去は、その部屋に未同期の入力がない状態で登録します。入院などで滞納が残る部屋は、通知書の対象のままになることがあります。',
+    { q: '退去した',
+      steps: ['「住人情報管理」で部屋を開いて<b>「退去」</b>を押します',
+              '確認画面で、なくなる滞納の金額と集金を止める月を確かめて「退去する」を押します。<b>滞納はなかったもの</b>になり、氏名と備考が消え、集金の対象から外れます',
+              '間違えたときは、同じ部屋を開いて「退去を取り消す」を押し、氏名を入れ直します'],
+      note: 'その部屋に未同期の入力があると登録できません。先に同期します。滞納を請求し続ける場合は、このボタンを使わず「無効期間管理」で理由「その他」を登録します。',
+      go: [['residents', '住人情報管理']] },
+    { q: '長く入院している',
+      steps: ['「無効期間管理」で理由「入院」の期間を登録します。いつ終わるか分からないときは、終了年月を未定のままにします',
+              '期間が終わったら、一覧の「終了」で終了月を確定します'],
+      note: '滞納が残る部屋は、通知書の対象のままになることがあります。',
       go: [['invalid', '無効期間管理']] },
     { q: '別の部屋へ引っ越した（滞納を引き継ぐ）',
-      steps: ['バックアップを作り、旧部屋の<b>滞納開始月</b>をメモします',
+      steps: ['バックアップを作り、旧部屋の<b>滞納開始月</b>と氏名をメモします',
               '新しい部屋の名前 →「滞納開始月を修正」で、旧部屋の開始月にします',
-              '旧部屋に、理由「退去」の無効期間を登録します（開始は引っ越した月、終了は未定）。旧部屋の滞納はなくなり、通知の対象から外れます',
-              '「住人情報管理」で両方の部屋の氏名・備考を更新し、同期します'],
+              '「住人情報管理」で新しい部屋の氏名・備考を入力します',
+              '「住人情報管理」で旧部屋を開いて「退去」を押します（旧部屋の滞納はなくなり、通知の対象から外れます）',
+              '同期します'],
       note: '新しい部屋に前の住人の滞納が残っている場合は、上書きしてしまうので先に確認してください。',
       go: [['backup', 'バックアップ管理'], ['collection', '自治会費管理'], ['invalid', '無効期間管理'], ['residents', '住人情報管理']] },
   ]],
@@ -5722,7 +5748,7 @@ function openAddInvalidPeriodModal() {
             <option value="その他">その他</option>
           </select>
           <div id="inv-moveout-note" style="display:none;font-size:12px;color:var(--red);margin-top:6px;">
-            開始年月は、いなくなった月を選びます。それまでの滞納はなかったものになります（登録前に金額を確認できます）。
+            開始年月は、いなくなった月を選びます。それまでの滞納はなかったものになり、氏名と備考は消えます（登録前に確認できます）。
           </div>
         </div>
         <div class="form-group">
@@ -5790,6 +5816,72 @@ function toggleInvMoveOutNote() {
   document.getElementById('inv-moveout-note').style.display = isMoveOut ? 'block' : 'none';
 }
 
+// 継続中の「退去」の無効期間（＝いま退去中）
+function moveOutRecord(room) {
+  return invalidPeriods.find(p => String(p.room) === String(room) && !p.to && String(p.reason || '').includes('退去'));
+}
+
+function thisYm() {
+  const d = new Date();
+  return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+async function addMemoLine(room, text) {
+  const d = new Date();
+  const today = `${thisYm()}/${String(d.getDate()).padStart(2, '0')}`;
+  const line = `[${today}] ${text}`;
+  memos[room] = memos[room] ? `${memos[room]}\n${line}` : line;
+  lsSave();
+  try {
+    await dbPutAll('memos', [{ room, memo: memos[room] }]);
+    await gasPost({ action: 'updateMemo', room, memo: memos[room] });
+  } catch(e) { /* メモの保存に失敗しても登録自体は有効 */ }
+}
+
+// 住人情報（氏名・備考）を保存して端末側にも反映する
+async function writeResident(room, name, note) {
+  assertGasSuccess(await gasPost({ action: 'updateResident', room, name, note }), '住人情報の更新');
+  const r = residents.find(r => r.room == room);
+  if (r) { r.name = name; r.note = note; }
+  lsSave();
+  await bestEffortLocalWrite(() => dbPutAll('residents', residents));
+}
+
+// 住人情報管理の「退去」ボタン
+async function startMoveOut(room) {
+  if (!navigator.onLine) { showToast('オフライン中は登録できません'); return; }
+  await confirmMoveOut(room, thisYm(), '', true);
+}
+
+// 次の人の入居: 退去の期間を入居の前の月で終了し、入居した月から集金の対象にする
+async function registerMoveIn(room, rec, name, note, month) {
+  if (!navigator.onLine) { showToast('オフライン中は登録できません'); return; }
+  if (!name) { showToast('次に入居する人の氏名を入れてください'); return; }
+  if (ymToNum(month) <= ymToNum(rec.from)) {
+    showToast(`入居した月は、${ymLabel(rec.from)}より後にしてください`);
+    return;
+  }
+  if (hasUnsyncedRoom(room)) { showToast('この部屋に未同期の入力があります。先に同期してください'); return; }
+  closeModal();
+  try {
+    await writeResident(room, name, note);
+    assertGasSuccess(await gasPost({ action: 'closeInvalidPeriod', room, from: rec.from, to: addMonths(month, -1) }), '入居の登録');
+  } catch(e) {
+    showToast('登録に失敗しました: ' + e.message);
+    renderResidentList();
+    return;
+  }
+  try {
+    await refreshInvalidPeriods();
+    await refreshRoomAfterMoveOut(room, month);
+    showToast('✓ 入居を登録しました');
+  } catch(e) {
+    showToast(`入居は登録しましたが、開始月の更新に失敗しました。部屋の名前 →「滞納開始月を修正」で${ymLabel(month)}にしてください`);
+  }
+  renderResidentList();
+  await addMemoLine(room, `入居: ${ymLabel(month)}から集金`);
+}
+
 function isMoveOutRecord(room, from) {
   return invalidPeriods.some(p => String(p.room) === String(room) && p.from === from && String(p.reason || '').includes('退去'));
 }
@@ -5807,12 +5899,12 @@ async function fetchRoomRecord(room) {
 }
 
 // その部屋の「長期」の印を計算し直して反映する（端末の古い値で上書きしないよう、サーバーの値を使う）。
-// minFrom を渡すと、滞納開始月がそれより前なら minFrom まで進める（退去の期間が終わったとき用。
-// 次の入居者の通知書に、前の住人の開始月が出ないようにする）
-async function refreshRoomAfterMoveOut(room, minFrom) {
+// newFrom を渡すと、滞納開始月をその月にする（退去の期間が終わったとき用。次の入居者は入居した月から。
+// 前の住人の開始月や前払いの続きが、次の人に引き継がれないようにする）
+async function refreshRoomAfterMoveOut(room, newFrom) {
   const server = await fetchRoomRecord(room);
   if (!server) return;
-  const from = minFrom && ymToNum(server.from) < ymToNum(minFrom) ? minFrom : server.from;
+  const from = newFrom || server.from;
   const rec = { room, from, to: server.to, longFlag: calcLongFlag(room, from, server.to) };
   if (from !== server.from || rec.longFlag !== Number(server.longFlag)) {
     assertGasSuccess(await gasPost({ action: 'syncUnpaid', records: [rec] }), '支払い状況の反映');
@@ -5823,8 +5915,9 @@ async function refreshRoomAfterMoveOut(room, minFrom) {
   updateStats();
 }
 
-// 登録前の確認（なくなる滞納の月数・金額を表示する）
-async function confirmMoveOut(room, from, to) {
+// 登録前の確認（なくなる滞納の月数・金額を表示する）。
+// pickMonth は住人情報管理の「退去」ボタンから開いた場合（この画面で月を選ぶ）
+async function confirmMoveOut(room, from, to, pickMonth) {
   if (hasUnsyncedRoom(room)) {
     showToast('この部屋に未同期の入力があります。先に同期してください');
     return;
@@ -5832,39 +5925,36 @@ async function confirmMoveOut(room, from, to) {
   try {
     const server = await fetchRoomRecord(room);
     await refreshInvalidPeriods();
+    if (pickMonth && moveOutRecord(room)) { showToast('この部屋はすでに退去中です'); closeModal(); return; }
 
-    let months = 0, range = '', recordFrom = from;
+    let months = 0, range = '';
     if (server) {
-      const d = new Date();
-      const nowYm = `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`;
       // 滞納として数えるのは今月まで（終了年月がある場合は、その月まで）
-      const through = [server.to, nowYm, to].filter(Boolean)
+      const through = [server.to, thisYm(), to].filter(Boolean)
         .reduce((a, b) => ymToNum(a) <= ymToNum(b) ? a : b);
       if (ymToNum(server.from) <= ymToNum(through)) {
         months = effectiveMonthCount(server.from, through, getInvalidMonthSet(room, through));
         range = server.from === through ? ymLabel(through) : `${ymLabel(server.from)}〜${ymLabel(through)}`;
       }
-      // いなくなった月より前の滞納も、なかったものにする
-      if (months > 0 && ymToNum(server.from) < ymToNum(from)) recordFrom = server.from;
     }
-    const reason = recordFrom === from ? '退去' : `退去（${ymLabel(from)}〜・それ以前の滞納は免除）`;
-    pendingMoveOut = { room, from: recordFrom, to, reason, months, range };
+    pendingMoveOut = { room, from, to, months, range, pickMonth, oldFrom: server ? server.from : '' };
 
     document.getElementById('modal-root').innerHTML = `
       <div class="overlay">
         <div class="confirm-modal">
-          <div class="confirm-title">${room}号室 ${getRoomName(room)} の退去</div>
+          <div class="confirm-title">${room}号室 ${escapeHtml(getRoomName(room) || '')} の退去</div>
           <div class="confirm-body">
             ${months > 0
               ? `<div class="confirm-amount">滞納 ¥${(months * MONTHLY_FEE).toLocaleString()} をなくします</div>
-                 <div class="confirm-amount-sub">${months}ヶ月分（${range}）</div>
-                 通知書・滞納者一覧の対象から外れます。受け取った記録は作りません。`
-              : 'なくなる滞納はありません。'}
-            ${recordFrom === from ? '' : `<br>無効期間は<b>${ymLabel(recordFrom)}から</b>として登録します。`}
+                 <div class="confirm-amount-sub">${months}ヶ月分（${range}）</div>`
+              : 'なくなる滞納はありません。<br>'}
+            ${to ? '' : '<b>氏名と備考を消して、集金の対象から外します。</b>'}受け取った記録は作りません。
+            ${pickMonth ? `<div style="margin-top:10px;font-size:13px;">集金を止める月
+              <input type="month" id="moveout-month" class="from-edit-field" value="${from.replace('/', '-')}"></div>` : ''}
           </div>
           <div class="confirm-actions">
             <button class="confirm-btn cancel" onclick="closeModal()">キャンセル</button>
-            <button class="confirm-btn danger" onclick="applyMoveOut()">退去で登録</button>
+            <button class="confirm-btn danger" onclick="applyMoveOut()">退去する</button>
           </div>
         </div>
       </div>`;
@@ -5876,35 +5966,47 @@ async function confirmMoveOut(room, from, to) {
 async function applyMoveOut() {
   const p = pendingMoveOut;
   if (!p) return;
+  let month = p.from;
+  if (p.pickMonth) {
+    const v = document.getElementById('moveout-month').value;
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(v)) { showToast('月を選んでください'); return; }
+    month = v.replace('-', '/');
+  }
   pendingMoveOut = null; // 二度押しでの重複登録を防ぐ
   closeModal();
 
+  // いなくなった月より前の滞納も、なかったものにする
+  const recordFrom = p.months > 0 && ymToNum(p.oldFrom) < ymToNum(month) ? p.oldFrom : month;
+  const reason = recordFrom === month ? '退去' : `退去（${ymLabel(month)}〜・それ以前の滞納は免除）`;
+  const before = residents.find(r => r.room == p.room);
+  const oldName = before ? before.name : '';
+  const oldNote = before ? (before.note || '') : '';
+
   try {
-    assertGasSuccess(await gasPost({ action: 'addInvalidPeriod', room: p.room, from: p.from, to: p.to, reason: p.reason }), '無効期間の登録');
+    assertGasSuccess(await gasPost({ action: 'addInvalidPeriod', room: p.room, from: recordFrom, to: p.to, reason }), '無効期間の登録');
   } catch(e) {
     showToast('登録に失敗しました: ' + e.message);
     return;
   }
+  const failed = [];
   try {
     await refreshInvalidPeriods();
     await refreshRoomAfterMoveOut(p.room, p.to ? addMonths(p.to, 1) : null);
-    showToast('✓ 退去を登録しました');
-  } catch(e) {
-    showToast('退去は登録しましたが、「長期」の印の更新に失敗しました。一覧から削除して、登録し直してください');
+  } catch(e) { failed.push('「長期」の印の更新'); }
+  // 終了年月がある登録（次の人がもう入居している）では、氏名を消さない
+  if (!p.to) {
+    try { await writeResident(p.room, '', ''); }
+    catch(e) { failed.push('氏名の削除'); }
   }
+  showToast(failed.length ? `退去は登録しましたが、${failed.join('と')}に失敗しました` : '✓ 退去を登録しました');
+  renderResidentList();
   renderInvalidPeriodsList();
 
-  if (p.months > 0) {
-    const d = new Date();
-    const today = `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
-    const line = `[${today}] 退去: 滞納${p.months}ヶ月分 ¥${(p.months * MONTHLY_FEE).toLocaleString()}（${p.range}）をなかったものとして処理`;
-    memos[p.room] = memos[p.room] ? `${memos[p.room]}\n${line}` : line;
-    lsSave();
-    try {
-      await dbPutAll('memos', [{ room: p.room, memo: memos[p.room] }]);
-      await gasPost({ action: 'updateMemo', room: p.room, memo: memos[p.room] });
-    } catch(e) { /* メモの保存に失敗しても登録自体は有効 */ }
-  }
+  const who = [oldName && `前の氏名: ${oldName}`, oldNote && `備考: ${oldNote}`].filter(Boolean).join('、');
+  const written = p.months > 0
+    ? `滞納${p.months}ヶ月分 ¥${(p.months * MONTHLY_FEE).toLocaleString()}（${p.range}）をなかったものとして処理`
+    : '滞納なし';
+  await addMemoLine(p.room, `退去${who ? `（${who}）` : ''}: ${written}`);
 }
 
 // ---- 終了確定モーダル ----
@@ -5953,7 +6055,7 @@ function confirmDeleteInvalidPeriod(room, from) {
         <div class="confirm-title">無効期間を削除しますか？</div>
         <div class="confirm-body">${room}号室・開始 ${from} の無効期間を削除します。<br>この操作は取り消せません。${
           invalidPeriods.some(p => String(p.room) === String(room) && p.from === from && !p.to && String(p.reason || '').includes('退去'))
-            ? '<br>退去でなくした滞納は、元に戻ります。' : ''}</div>
+            ? '<br>退去でなくした滞納は、元に戻ります。消した氏名は入力し直してください（督促メモに残っています）。' : ''}</div>
         <div class="confirm-actions">
           <button class="confirm-btn cancel" onclick="closeModal()">キャンセル</button>
           <button class="confirm-btn danger" onclick="doDeleteInvalidPeriod(${room}, '${from}')">削除する</button>
@@ -5974,6 +6076,7 @@ async function doDeleteInvalidPeriod(room, from) {
     showToast('✓ 削除しました');
     closeModal();
     renderInvalidPeriodsList();
+    renderResidentList();
   } catch(e) {
     showToast('削除に失敗しました: ' + e.message);
   }
