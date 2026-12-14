@@ -213,7 +213,15 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Hiragino Sans','Hiragino Kaku
   #fk-list .mc{padding:12px 2px;}
   #fk-list .mc .ml{font-size:12px;}
   #fk-summary{padding:10px 12px !important;}
+  #hs-list .room-row{flex-wrap:wrap;padding:10px 12px;gap:8px;}
+  #hs-list .room-info{order:1;flex:0 0 100%;width:auto;display:flex;align-items:baseline;gap:8px;}
+  #hs-list .months-row{order:2;flex:0 0 100%;}
 }
+/* 受領履歴: マスに受領日を2段（月/日と年）で出すので、どのマスも同じ高さにする */
+#hs-list .mc{padding:8px 2px;}
+#hs-list .mc .mi{min-height:34px;display:flex;flex-direction:column;align-items:center;justify-content:center;}
+.hs-date{font-size:14px;font-weight:700;line-height:1.3;}
+.hs-year{font-size:10px;line-height:1.2;}
 
 /* 未払いタブ */
 .unpaid-item{border:1px solid var(--red-b);border-radius:var(--r);padding:14px 20px;margin:10px 24px;background:var(--red-l);display:flex;justify-content:space-between;align-items:center;cursor:pointer;}
@@ -425,6 +433,13 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Hiragino Sans','Hiragino Kaku
             <div class="menu-card-body">
               <div class="menu-card-title">振込消込</div>
               <div class="menu-card-sub">振込世帯の入金を通帳と照合して消込</div>
+            </div>
+          </div>
+          <div class="menu-card purple" onclick="showScreen('history')">
+            <div class="menu-card-icon">📅</div>
+            <div class="menu-card-body">
+              <div class="menu-card-title">受領履歴</div>
+              <div class="menu-card-sub">いつ支払われたかを月のマスで確認</div>
             </div>
           </div>
           <div class="menu-card red" onclick="showScreen('arrearslist')">
@@ -1201,6 +1216,30 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Hiragino Sans','Hiragino Kaku
       </p>
     </div>
 
+    <!-- 受領履歴 -->
+    <div id="screen-history" style="display:none;">
+      <div class="term-bar">
+        <button class="term-arrow" id="hs-btn-prev" onclick="hsChangeTerm(-1)">‹</button>
+        <div class="term-center" onclick="hsOpenTermPicker()" style="cursor:pointer;">
+          <div class="term-name" id="hs-term-name"></div>
+          <div class="term-hint">タップで期を選ぶ</div>
+        </div>
+        <button class="term-arrow" id="hs-btn-next" onclick="hsChangeTerm(1)">›</button>
+      </div>
+      <div class="term-bar" style="background:var(--gray-l);padding:6px 24px;">
+        <button class="term-arrow" id="hs-floor-prev" onclick="hsChangeFloor(-1)">‹</button>
+        <div class="term-center">
+          <div class="term-name" id="hs-floor-name" style="font-size:13px;color:var(--text2);">全フロア</div>
+        </div>
+        <button class="term-arrow" id="hs-floor-next" onclick="hsChangeFloor(1)">›</button>
+      </div>
+      <div id="hs-list"></div>
+      <p style="padding:12px 24px;font-size:12px;color:var(--text3);line-height:1.6;">
+        日付は、アプリで受領登録した日です。マスをタップすると詳しい内容、部屋番号をタップするとその部屋の履歴が出ます。
+        ✓だけのマスは、日付の記録がない支払いです。この画面は見るだけで、記録は変わりません。
+      </p>
+    </div>
+
     <!-- 支払い整合性チェック -->
     <div id="screen-reconcile" style="display:none;">
       <div class="finance-section">
@@ -1291,7 +1330,7 @@ let currentTab    = 'col';
 
 function showScreen(name, pushStack = true) {
   // 全画面非表示
-  ['menu','collection','residents','ledger','expense','income','coldoc','report','hallreceipt','residentlist','householdreceipt','notice','arrears','invalid','routine','reconcile','furikomi','arrearslist','backup','help'].forEach(s => {
+  ['menu','collection','residents','ledger','expense','income','coldoc','report','hallreceipt','residentlist','householdreceipt','notice','arrears','invalid','routine','reconcile','furikomi','arrearslist','backup','help','history'].forEach(s => {
     document.getElementById('screen-' + s).style.display = 'none';
   });
   document.getElementById('screen-' + name).style.display = 'block';
@@ -1327,6 +1366,7 @@ function showScreen(name, pushStack = true) {
   if (name === 'arrearslist') initArrearsList();
   if (name === 'backup')     initBackup();
   if (name === 'help')       initHelp();
+  if (name === 'history')    initHistory();
   if (name === 'routine')    initRoutineExpense();
 }
 
@@ -1345,6 +1385,7 @@ function updateHeader(name) {
     collection: '自治会費管理',
     residents:  '住人情報管理',
     ledger:     '出納連携',
+    history:    '受領履歴',
     expense:    '出金登録',
     income:     '収入登録',
     coldoc:     '集金日程ドキュメント作成',
@@ -1704,7 +1745,7 @@ function receiveMonthYm(room, ym) {
         ym: cur,
         type,
         amount: MONTHLY_FEE,
-        receivedAt: today.toISOString().slice(0,10)
+        receivedAt: localDateStr(today)
       });
     }
     cur = addMonths(cur, 1);
@@ -1738,6 +1779,10 @@ function unreceiveMonthYm(room, ym) {
   persistPendingState();
 }
 
+// 端末の現地時刻の日付（YYYY-MM-DD）
+function localDateStr(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 function ymLabel(ym) {
   const [y, m] = ym.split('/').map(Number);
   return `${y}年${m}月`;
@@ -3527,7 +3572,7 @@ let expenseYear, expenseMonth;
 
 function initExpense() {
   const today = new Date();
-  document.getElementById('exp-date').value = today.toISOString().slice(0,10);
+  document.getElementById('exp-date').value = localDateStr(today);
   if (!expenseYear) { expenseYear = today.getFullYear(); expenseMonth = today.getMonth() + 1; }
   renderExpenseMonthLabel();
   renderQuickItems();
@@ -3768,7 +3813,7 @@ let incomeYear, incomeMonth;
 
 function initIncome() {
   const today = new Date();
-  document.getElementById('inc-date').value = today.toISOString().slice(0,10);
+  document.getElementById('inc-date').value = localDateStr(today);
   if (!incomeYear) { incomeYear = today.getFullYear(); incomeMonth = today.getMonth() + 1; }
   renderIncomeMonthLabel();
   renderQuickItemsIncome();
@@ -5192,6 +5237,197 @@ function fkOpenTermPicker() {
 }
 
 // ===================================================
+// 受領履歴（いつ受け取ったか）
+// ===================================================
+// 支払い済みかどうかは集金画面と同じ判定（monthStatusYm）を使い、そこへ受領ログの受領日を重ねる
+let hsIdx = 0;
+let hsFloorIdx = 0;      // FLOORS の位置（0 = 全フロア）
+let hsRecords = null;    // サーバーの受領ログ（null = 読み込み前・失敗）
+
+async function initHistory() {
+  hsIdx = Math.min(Math.max(CURRENT_IDX, 0), TERMS.length - 1);
+  hsFloorIdx = 0;
+  await hsLoad();
+}
+
+async function hsLoad() {
+  const listEl = document.getElementById('hs-list');
+  hsRecords = null;
+  hsRender();
+  if (!navigator.onLine) {
+    listEl.innerHTML = '<div class="empty-state">オフライン中は利用できません</div>';
+    return;
+  }
+  listEl.innerHTML = '<div class="empty-state">読み込み中...</div>';
+  try {
+    const data = await gasGet({ action: 'getReceiptHistory' });
+    if (!data || data.success !== true) throw new Error((data && data.error) || 'データを取得できませんでした');
+    hsRecords = data.records;
+    hsRender();
+  } catch (e) {
+    listEl.innerHTML = `<div class="empty-state" style="color:var(--red);">読み込みに失敗しました（${escapeHtml(e.message)}）<br>
+      <button class="confirm-btn cancel" style="margin-top:10px;" onclick="hsLoad()">再試行</button></div>`;
+  }
+}
+
+// サーバーの受領ログに、まだ同期していない端末内の受領を足す
+function hsAllRecords() {
+  const key = r => `${r.room}|${r.ym}|${r.type}`;
+  const saved = new Set((hsRecords || []).map(key));
+  const pending = pendingLedger
+    .filter(l => !saved.has(key(l)))
+    .map(l => ({ date: String(l.receivedAt).replace(/-/g, '/'), room: Number(l.room), ym: l.ym, type: l.type, amount: l.amount, unsynced: true }));
+  return (hsRecords || []).concat(pending);
+}
+
+function hsDateLabel(date) {
+  const [y, m, d] = date.split('/').map(Number);
+  return `${y}年${m}月${d}日`;
+}
+
+function hsName(room) {
+  return getRoomName(room) || (moveOutRecord(room) ? '退去' : '');
+}
+
+function hsRender() {
+  const t = TERMS[hsIdx];
+  const floor = FLOORS[hsFloorIdx];
+  document.getElementById('hs-term-name').textContent = `${t.year}年度 ${t.half} ▾`;
+  document.getElementById('hs-btn-prev').disabled = hsIdx === 0;
+  document.getElementById('hs-btn-next').disabled = hsIdx >= hsMaxIdx();
+  document.getElementById('hs-floor-name').textContent = floor ? `${floor}F` : '全フロア';
+  document.getElementById('hs-floor-prev').disabled = hsFloorIdx === 0;
+  document.getElementById('hs-floor-next').disabled = hsFloorIdx === FLOORS.length - 1;
+  if (!hsRecords) return;
+
+  const logs = new Map();
+  hsAllRecords().forEach(r => {
+    const k = `${r.room}|${r.ym}`;
+    if (!logs.has(k)) logs.set(k, []);
+    logs.get(k).push(r);
+  });
+
+  const rooms = residents.map(r => r.room)
+    .filter(r => !SKIP_ROOMS.includes(r) && (!floor || Math.floor(r / 100) === floor))
+    .sort((a, b) => a - b);
+
+  let html = '', lastFloor = null;
+  rooms.forEach(room => {
+    const f = Math.floor(room / 100);
+    if (!floor && f !== lastFloor) { html += `<div class="floor-label">${f}階</div>`; lastFloor = f; }
+    const special = getSpecialLabel(room);
+    html += `<div class="room-row">
+      <div class="room-info" onclick="hsShowRoom(${room})" style="cursor:pointer;">
+        <div class="room-num">${room}</div>
+        <div class="room-name">${escapeHtml(hsName(room))}</div>
+      </div>
+      <div class="months-row">`;
+    t.months.forEach((label, i) => {
+      const ym = termMonthYM(t, i);
+      const found = logs.get(`${room}|${ym}`);
+      const status = monthStatusYm(room, ym);
+      let cls, body;
+      if (found && (special || status !== 'unpaid')) {
+        const [y, m, d] = found.map(r => r.date).sort().pop().split('/').map(Number);
+        cls = 'paid';
+        body = `<div class="hs-date">${m}/${d}</div><div class="hs-year">${y}年</div>`;
+      } else if (special) {
+        cls = 'future';
+        body = `<div class="hs-year">${special}</div>`;
+      } else {
+        cls = status;
+        body = status === 'paid' ? '✓' : status === 'unpaid' ? '✗' : status === 'invalid' ? '／' : '–';
+        if (found) body += '<div class="hs-year">記録あり</div>';
+      }
+      html += `<div class="mc ${cls}" style="cursor:pointer;" onclick="hsShowMonth(${room},'${ym}')">
+        <div class="ml">${label}</div>
+        <div class="mi">${body}</div>
+      </div>`;
+    });
+    html += '</div></div>';
+  });
+  document.getElementById('hs-list').innerHTML = html || '<div class="empty-state">部屋がありません</div>';
+}
+
+function hsModal(title, sub, body) {
+  document.getElementById('modal-root').innerHTML = `
+    <div class="overlay" onclick="if(event.target===this)closeModal()">
+      <div class="confirm-modal" style="max-height:80vh;overflow:auto;">
+        <div class="confirm-title">${title}</div>
+        <div class="confirm-body">${sub ? `<div style="margin-bottom:8px;">${sub}</div>` : ''}${body}</div>
+        <div class="confirm-actions"><button class="confirm-btn cancel" onclick="closeModal()">閉じる</button></div>
+      </div>
+    </div>`;
+}
+
+function hsShowMonth(room, ym) {
+  const found = hsAllRecords().filter(r => r.room === room && r.ym === ym).sort((a, b) => a.date.localeCompare(b.date));
+  const special = getSpecialLabel(room);
+  const status = monthStatusYm(room, ym);
+  let body;
+  if (found.length) {
+    body = found.map(r => `<div class="confirm-amount">${hsDateLabel(r.date)}</div>
+      <div class="confirm-amount-sub">¥${Number(r.amount).toLocaleString()}・${escapeHtml(r.type)}${r.unsynced ? '（まだ同期していません）' : ''}</div>`).join('');
+    if (!special && status === 'unpaid') body += '受領の記録はありますが、いまは未払いに戻されています。';
+  } else if (special) {
+    body = special === '振込' ? '振込の世帯です。入金は「振込消込」で確認します。' : '集金の対象外の世帯です。';
+  } else {
+    body = status === 'paid'    ? '支払い済みですが、受領日の記録はありません（アプリで受領登録を始める前の支払いなど）。'
+         : status === 'invalid' ? '集金しない期間です。'
+         : 'まだ支払われていません。';
+  }
+  hsModal(`${room}号室 ${escapeHtml(hsName(room))}`, `${ymLabel(ym)}分`, body);
+}
+
+// その部屋の受領を、受け取った日ごとにまとめて新しい順に表示する
+function hsShowRoom(room) {
+  const byDate = new Map();
+  hsAllRecords().filter(r => r.room === room).forEach(r => {
+    if (!byDate.has(r.date)) byDate.set(r.date, []);
+    byDate.get(r.date).push(r);
+  });
+  const body = [...byDate.keys()].sort().reverse().map(date => {
+    const list = byDate.get(date).sort((a, b) => a.ym.localeCompare(b.ym));
+    const total = list.reduce((s, r) => s + Number(r.amount), 0);
+    return `<div style="padding:8px 0;border-bottom:1px solid var(--gray-b);">
+      <div style="display:flex;justify-content:space-between;gap:8px;"><b>${hsDateLabel(date)}</b><b>¥${total.toLocaleString()}</b></div>
+      <div style="font-size:12px;color:var(--text2);">${list.map(r => ymLabel(r.ym)).join('・')}分${list.some(r => r.unsynced) ? '（未同期を含む）' : ''}</div>
+    </div>`;
+  }).join('');
+  hsModal(`${room}号室 ${escapeHtml(hsName(room))}`, '受領の履歴（新しい順）', body || '受領日の記録はありません。');
+}
+
+function hsMaxIdx() { return Math.min(CURRENT_IDX + 2, TERMS.length - 1); }
+
+function hsChangeTerm(d) {
+  const ni = hsIdx + d;
+  if (ni < 0 || ni > hsMaxIdx()) return;
+  hsIdx = ni;
+  hsRender();
+}
+
+function hsChangeFloor(d) {
+  const ni = hsFloorIdx + d;
+  if (ni < 0 || ni >= FLOORS.length) return;
+  hsFloorIdx = ni;
+  hsRender();
+}
+
+function hsOpenTermPicker() {
+  const hi = hsMaxIdx();
+  const years = [...new Set(TERMS.slice(0, hi + 1).map(t => t.year))].sort((a, b) => b - a);
+  const btn = (y, half) => {
+    const idx = TERMS.findIndex(t => t.year === y && t.half === half);
+    if (idx < 0 || idx > hi) return '<span style="flex:1;"></span>';
+    const style = idx === hsIdx ? 'background:var(--blue2);color:var(--white);' : '';
+    return `<button class="confirm-btn cancel" style="flex:1;${style}" onclick="closeModal();hsIdx=${idx};hsRender();">${half}${idx === CURRENT_IDX ? '（今期）' : ''}</button>`;
+  };
+  const rows = years.map(y => `<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;">
+    <span style="width:62px;font-size:13px;">${y}年度</span>${btn(y, '前期')}${btn(y, '後期')}</div>`).join('');
+  hsModal('表示する期を選ぶ', '', rows);
+}
+
+// ===================================================
 // バックアップ管理
 // ===================================================
 let backupData = null;
@@ -5266,6 +5502,11 @@ const HELP_SECTIONS = [
       go: [['expense', '出金登録'], ['income', '収入登録']] },
   ]],
   ['入居・退去・引っ越し', [
+    { q: 'いつ支払ったかを確認したい',
+      steps: ['「受領履歴」を開きます。支払い済みのマスに、受領登録した日が出ます',
+              'マスをタップすると金額などの詳しい内容、部屋番号をタップするとその部屋の履歴が出ます'],
+      note: '✓だけのマスは、日付の記録がない支払い（アプリで受領登録を始める前の分など）です。',
+      go: [['history', '受領履歴']] },
     { q: '新しい人が入居した',
       steps: ['「住人情報管理」で部屋を開きます',
               '退去中の部屋は、氏名と<b>入居した月</b>を入れて保存します（その月から集金の対象になります）',
